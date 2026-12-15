@@ -1,1 +1,96 @@
+name: Build iOS IPA for SideStore
 
+on:
+  workflow_dispatch:
+    inputs:
+      project_subfolder:
+        description: 'ZIP içinden çıkan klasör adı (örneğin Gore-Sandbox-0.13.0)'
+        required: false
+        default: 'Gore-Sandbox-0.13.0'
+
+jobs:
+  build-ios:
+    name: Build Unity iOS & IPA
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract project ZIP if present
+        run: |
+          if [ -f "Gore-Sandbox-0.13.0.zip" ]; then
+            mkdir -p extracted_project
+            unzip -q "Gore-Sandbox-0.13.0.zip" -d extracted_project
+            ls -la extracted_project
+          fi
+
+      - name: Locate Unity project folder
+        id: locate
+        run: |
+          SUB="${{ inputs.project_subfolder }}"
+          if [ -d "extracted_project/$SUB/Assets" ]; then
+            echo "project_path=extracted_project/$SUB" >> "$GITHUB_OUTPUT"
+          elif [ -d "extracted_project/Assets" ]; then
+            echo "project_path=extracted_project" >> "$GITHUB_OUTPUT"
+          elif [ -d "$SUB/Assets" ]; then
+            echo "project_path=$SUB" >> "$GITHUB_OUTPUT"
+          elif [ -d "Assets" ]; then
+            echo "project_path=." >> "$GITHUB_OUTPUT"
+          else
+            echo "Unity Assets klasörü bulunamadı!"
+            exit 1
+          fi
+
+      - name: Cache Unity Library
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.locate.outputs.project_path }}/Library
+          key: unity-ios-library-${{ runner.os }}-${{ hashFiles(format('{0}/ProjectSettings/**', steps.locate.outputs.project_path), format('{0}/Packages/**', steps.locate.outputs.project_path)) }}
+          restore-keys: |
+            unity-ios-library-${{ runner.os }}-
+
+      - name: Activate Unity & Build iOS Xcode Project
+        uses: game-ci/unity-builder@v4
+        env:
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        with:
+          projectPath: ${{ steps.locate.outputs.project_path }}
+          unityVersion: 6000.0.23f1
+          targetPlatform: iOS
+          buildMethod: CIBuild.BuildIOS
+          customParameters: -nographics
+
+      - name: Build IPA with Xcode (Unsigned for SideStore)
+        run: |
+          XCODE_DIR="build/iOS"
+          if [ ! -d "$XCODE_DIR" ]; then
+            echo "Xcode çıktı klasörü bulunamadı: $XCODE_DIR"
+            exit 1
+          fi
+
+          xcodebuild -project "$XCODE_DIR/Unity-iPhone.xcodeproj" \
+            -scheme Unity-iPhone \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath "$PWD/build/GoreSandbox.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_IDENTITY="" \
+            archive
+
+          APP_PATH="$PWD/build/GoreSandbox.xcarchive/Products/Applications/Gore Sandbox.app"
+          if [ ! -d "$APP_PATH" ]; then
+            APP_PATH=$(find "$PWD/build/GoreSandbox.xcarchive/Products/Applications" -maxdepth 1 -name "*.app" | head -n 1)
+          fi
+
+          mkdir -p "$PWD/build/ipa_package/Payload"
+          cp -R "$APP_PATH" "$PWD/build/ipa_package/Payload/"
+          cd "$PWD/build/ipa_package"
+          zip -qry "$PWD/../GoreSandbox-iOS.ipa" Payload
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GoreSandbox-iOS-IPA
+          path: build/GoreSandbox-iOS.ipa
+          if-no-files-found: error
